@@ -126,6 +126,33 @@ class LarkBot:
             print(f"[Lark] Warning: Sheet tab lookup failed: {e}")
         return None
 
+    def _wait_for_stable_file_size(self, file_path, checks=3, interval=0.5, max_wait=15):
+        """
+        Polls the file's size until it stops changing across `checks` consecutive
+        reads, confirming the writer (e.g. ffmpeg finalizing a recording) is
+        actually done rather than just recently exited. Best-effort - if the
+        size never stabilizes within max_wait, proceeds anyway with a warning
+        rather than blocking the upload indefinitely.
+        """
+        stable_count = 0
+        last_size = -1
+        elapsed = 0
+        while elapsed < max_wait:
+            try:
+                size = os.path.getsize(file_path)
+            except OSError:
+                return
+            if size == last_size:
+                stable_count += 1
+                if stable_count >= checks:
+                    return
+            else:
+                stable_count = 0
+            last_size = size
+            time.sleep(interval)
+            elapsed += interval
+        print(f"[Lark] Warning: File size for '{os.path.basename(file_path)}' did not stabilize within {max_wait}s, uploading anyway.")
+
     def upload_file_to_drive(self, file_path, folder_token, convert_to_sheet=False):
         """
         Uploads a file to a specific Lark Drive / Wiki folder token.
@@ -151,6 +178,15 @@ class LarkBot:
 
         if not self.tenant_access_token:
             self.get_tenant_access_token()
+
+        # ffmpeg's SIGINT-triggered shutdown can still be flushing the MP4
+        # trailer for a moment after the process itself appears to have died -
+        # stop_external_recorder() only waits for the PROCESS to exit, not for
+        # the file to stop changing. Uploading before it's stable causes Lark
+        # to reject it: "actual size is inconsistent with the parameter
+        # declaration size" (code 1062009), since the size read here no longer
+        # matches what's actually on disk by the time the bytes are sent.
+        self._wait_for_stable_file_size(file_path)
 
         file_size = os.path.getsize(file_path)
         file_name = os.path.basename(file_path)

@@ -1,11 +1,22 @@
 from playwright.sync_api import sync_playwright
+from window_utils import get_display_bounds, position_scrcpy_window
 
 def type_url_with_suggestions():
+    # --start-maximized just maximizes on whatever display Chrome defaults to,
+    # which is exactly why this used to open on the wrong monitor - explicit
+    # position/size args pin it to the same target display as main.py/script.py.
+    x, y, width, height = get_display_bounds()
+    chrome_width = int(width * 0.75)
+
     with sync_playwright() as p:
         # Launch browser visibly
-        browser = p.chromium.launch(headless=False, args=["--start-maximized"])
+        browser = p.chromium.launch(
+            headless=False,
+            args=[f"--window-position={x},{y}", f"--window-size={chrome_width},{height}"]
+        )
         context = browser.new_context(no_viewport=True)
         page = context.new_page()
+        position_scrcpy_window()
 
         target_url = "https://www.casinofortunegate.com"
         

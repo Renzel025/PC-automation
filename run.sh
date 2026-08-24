@@ -2,11 +2,42 @@
 set -e
 set -o pipefail
 
-# Define these and register the cleanup trap FIRST, before anything that could
-# fail (cd, venv activation, PATH export, starting the recorder). If a failure
-# happens before the trap is registered, cleanup() never runs at all - no Lark
-# notification, no recorder stop, nothing. This exact scenario is what silently
-# swallowed a failed run before this fix.
+# Always run relative to this script's own location, regardless of what
+# invoked it (interactive shell vs. launchd, which has no guaranteed working
+# directory). Needed before the lock file check below, since that path is
+# relative to here.
+cd "$(dirname "$0")"
+
+# Prevent overlapping runs - e.g. launchd firing a scheduled run while a
+# manual run is still going. Two instances at once race on the same Lark
+# report state file (each unaware of the other's upload, producing duplicate
+# files instead of one replacing the other), on top of two Chrome/ffmpeg/ADB
+# sessions fighting over the same phone simultaneously. This check must run
+# BEFORE the cleanup trap is registered below, so a skipped run exits cleanly
+# without firing a bogus Lark notification for work that never happened.
+mkdir -p downloaded_files
+LOCK_FILE="downloaded_files/automation.lock"
+if [ -f "$LOCK_FILE" ]; then
+    LOCK_PID=$(cat "$LOCK_FILE" 2>/dev/null || echo "")
+    if [ -n "$LOCK_PID" ] && kill -0 "$LOCK_PID" 2>/dev/null; then
+        echo "=========================================="
+        echo " Another automation run is already in progress (PID $LOCK_PID)."
+        echo " Skipping this run entirely to avoid duplicate uploads and two"
+        echo " Chrome/ffmpeg/ADB sessions fighting over the same phone at once."
+        echo "=========================================="
+        exit 0
+    else
+        echo "Stale lock file found (PID $LOCK_PID no longer running) - removing it."
+        rm -f "$LOCK_FILE"
+    fi
+fi
+echo $$ > "$LOCK_FILE"
+
+# Define these and register the cleanup trap next, before anything else that
+# could fail (venv activation, PATH export, starting the recorder). If a
+# failure happens before the trap is registered, cleanup() never runs at all -
+# no Lark notification, no recorder stop, nothing. This exact scenario is what
+# silently swallowed a failed run before this fix.
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 START_TIME=$(date +"%H:%M:%S")
 RECORDING_PATH="recordings/automation_${TIMESTAMP}.mp4"
@@ -32,13 +63,11 @@ cleanup() {
         echo "=========================================="
         python lark_bot.py "$RECORDING_PATH" "FAIL"
     fi
+
+    rm -f "$LOCK_FILE"
 }
 trap cleanup EXIT
 
-# Always run relative to this script's own location and its venv, regardless of
-# what invoked it (interactive shell vs. launchd, which has no venv activated
-# and no guaranteed working directory).
-cd "$(dirname "$0")"
 source .venv/bin/activate
 
 # launchd gives spawned processes a bare-minimum PATH with no Homebrew location,

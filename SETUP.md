@@ -38,6 +38,44 @@ adb --version
 scrcpy --version
 ```
 
+### How ADB specifically gets installed, and what its "service" actually is
+
+There's no separate "install adb" step - `adb` comes bundled inside the
+`android-platform-tools` Homebrew cask. Installing that one package is all
+that's needed:
+```bash
+brew install android-platform-tools
+```
+
+This puts the binary at `/opt/homebrew/bin/adb` (Apple Silicon Macs),
+symlinked from the actual versioned install under
+`/opt/homebrew/Caskroom/android-platform-tools/<version>/`. Check exactly
+what's installed and confirm it's current:
+```bash
+adb version
+# Android Debug Bridge version 1.0.41
+# Version 37.0.1-15733141
+# Installed as /opt/homebrew/bin/adb
+
+brew info android-platform-tools    # shows the latest available version to compare against
+```
+
+**There's no separate ADB service to install or enable.** What people call
+"the ADB service" is just `adb`'s own background server process, which it
+spins up automatically the first time any `adb` command runs - you'll see
+this exact output the first time in a fresh shell:
+```
+* daemon not running; starting now at tcp:5037
+* daemon started successfully
+```
+That daemon listens locally on `tcp:5037` and is what actually holds the
+connection to your phone open. It's not a `launchd` service, doesn't need
+`brew services start`, and isn't configured anywhere - it just exists for as
+long as something needs it, and restarting it is just:
+```bash
+adb kill-server && adb start-server
+```
+
 ## 3. Python environment
 
 ```bash

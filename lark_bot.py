@@ -101,7 +101,30 @@ class LarkBot:
         except Exception as e:
             print(f"[Lark] Warning: Could not save report state file: {e}")
 
-        return token, doc_type
+        return token, doc_type, delete_token
+
+    def _get_sheet_id_for_tab(self, spreadsheet_obj_token, tab_title):
+        """
+        Looks up the internal sheet_id for a tab by its title, so the notification
+        link can deep-link straight to the current shift's tab instead of just the
+        spreadsheet's default view. Needs the underlying obj_token (delete_token),
+        not the wiki display token - the Sheets API lives in the Drive namespace.
+        """
+        if not tab_title:
+            return None
+        try:
+            url = f"{LARK_BASE_URL}/open-apis/sheets/v3/spreadsheets/{spreadsheet_obj_token}/sheets/query"
+            headers = {"Authorization": f"Bearer {self.tenant_access_token}"}
+            res = requests.get(url, headers=headers, timeout=15).json()
+            if res.get("code") != 0:
+                print(f"[Lark] Warning: Could not query sheet tabs: {res.get('msg')}")
+                return None
+            for sheet in res.get("data", {}).get("sheets", []):
+                if sheet.get("title") == tab_title or sheet.get("title", "").startswith(tab_title):
+                    return sheet.get("sheet_id")
+        except Exception as e:
+            print(f"[Lark] Warning: Sheet tab lookup failed: {e}")
+        return None
 
     def upload_file_to_drive(self, file_path, folder_token, convert_to_sheet=False):
         """
@@ -376,6 +399,7 @@ class LarkBot:
         excel_name=None,
         excel_token=None,
         excel_doc_type="file",
+        excel_sheet_id=None,
         video_name=None,
         video_token=None,
         note=None
@@ -408,10 +432,13 @@ class LarkBot:
         status_title = f"PC/WEB Hourly Automation Completed ({shift_tab or get_current_shift_prefix()})" if status == "SUCCESS" else f"⚠️ Automation Failed ({shift_tab or get_current_shift_prefix()})"
 
         excel_path_segment = {"sheet": "sheets", "wiki": "wiki"}.get(excel_doc_type, "file")
+        excel_url = f"https://{LARK_DOMAIN}/{excel_path_segment}/{excel_token}"
+        if excel_sheet_id:
+            excel_url += f"?sheet={excel_sheet_id}"
         video_link_text = f"[{video_name}](https://{LARK_DOMAIN}/file/{video_token})" if video_token else f"`{video_name or 'Uploaded to Video Folder'}`"
-        excel_link_text = f"[{excel_name}](https://{LARK_DOMAIN}/{excel_path_segment}/{excel_token})" if excel_token else f"`{excel_name or 'Updated'}`"
+        excel_link_text = f"[{excel_name}]({excel_url})" if excel_token else f"`{excel_name or 'Updated'}`"
 
-        action_msg = f"**Action Required:** Automation is done. Please proceed to test [**Manual EKYC**]({self.ekyc_url})." if status == "SUCCESS" else f"**Action Required:** Automation encountered errors. Please check recording and [**Manual EKYC**]({self.ekyc_url})."
+        action_msg = "**Action Required:** Automation is done. Please proceed to test Manual EKYC." if status == "SUCCESS" else "**Action Required:** Automation encountered errors. Please check recording and Manual EKYC."
 
         elements = [
             {
@@ -450,7 +477,7 @@ class LarkBot:
                     "content": "Open Hourly Sheet"
                 },
                 "type": "default",
-                "url": f"https://{LARK_DOMAIN}/{excel_path_segment}/{excel_token}"
+                "url": excel_url
             })
 
         if actions:
@@ -580,9 +607,12 @@ class LarkBot:
         # Step 3: Upload Daily Test Results Excel to Dedicated Reports Folder, converted to a native Sheet
         excel_token = None
         excel_doc_type = "file"
+        excel_sheet_id = None
         if excel_path and os.path.exists(excel_path) and self.report_folder_token:
             try:
-                excel_token, excel_doc_type = self._upload_daily_report(excel_path)
+                excel_token, excel_doc_type, excel_delete_token = self._upload_daily_report(excel_path)
+                if excel_delete_token and shift_tab:
+                    excel_sheet_id = self._get_sheet_id_for_tab(excel_delete_token, shift_tab)
             except Exception as e:
                 print(f"[Lark] Warning: Excel report upload failed: {e}")
 
@@ -594,6 +624,7 @@ class LarkBot:
                 excel_name=excel_name,
                 excel_token=excel_token,
                 excel_doc_type=excel_doc_type,
+                excel_sheet_id=excel_sheet_id,
                 video_name=video_name,
                 video_token=video_token,
                 note=note

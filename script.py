@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
 from seleniumbase import sb_cdp
+from window_utils import arrange_recording_layout
 
 # Load environment variables from .env file
 load_dotenv()
@@ -221,6 +222,7 @@ def dismiss_all_popups(page, max_attempts=5):
 # ==========================================
 
 sb = sb_cdp.Chrome()
+arrange_recording_layout(sb)
 sb.goto("https://www.casinoplus.com/home/?popup=login")
 time.sleep(2)
 
@@ -381,15 +383,73 @@ try:
                 live_agent_tab = page.get_by_role("tab", name="Live Agent", exact=False).first
 
             live_agent_tab.wait_for(state="visible", timeout=8000)
-            live_agent_tab.click(force=True)
-            print("Live Agent tab clicked successfully!")
-            page.wait_for_timeout(8000)
+            # force=True bypasses Playwright's actionability checks and dispatches a raw
+            # click - for this MUI Tab (with its ripple animation), that has been silently
+            # NOT triggering the underlying onChange handler: the click "succeeds" with no
+            # error, but the tab's aria-selected state never actually flips, so the Live
+            # Agent panel (and its chat iframe) never mounts. A normal click waits for the
+            # element to be genuinely stable/actionable first, which is what's needed here.
+            try:
+                live_agent_tab.click()
+            except Exception as e:
+                log_error("Live Agent tab normal click failed, falling back to forced click", e)
+                live_agent_tab.click(force=True)
+
+            # Verify the click actually took effect instead of assuming success - this is
+            # exactly the check that was missing before, which let a no-op click through.
+            tab_selected = False
+            for _ in range(5):
+                try:
+                    if live_agent_tab.get_attribute("aria-selected") == "true":
+                        tab_selected = True
+                        break
+                except Exception as e:
+                    log_error("Checking Live Agent tab aria-selected state", e)
+                page.wait_for_timeout(500)
+
+            if tab_selected:
+                print("Live Agent tab clicked successfully (confirmed selected)!")
+            else:
+                print("Warning: Live Agent tab click did not visibly select the tab, retrying once...")
+                try:
+                    live_agent_tab.click()
+                    page.wait_for_timeout(1000)
+                    if live_agent_tab.get_attribute("aria-selected") == "true":
+                        print("Live Agent tab selected on retry.")
+                    else:
+                        print("Live Agent tab still not selected after retry - proceeding anyway.")
+                except Exception as e:
+                    log_error("Live Agent tab retry click", e)
+
+            page.wait_for_timeout(15000)
 
             # Robust frame / chat input search
             chat_target = None
             chat_input = None
+            known_widget_frame_seen = False
 
-            for _ in range(20):
+            for _ in range(40):
+                # Fast/targeted path first: the live chat widget is a third-party embed at
+                # cplivechat-fullpage.client10.me, in a cross-origin iframe. Its load time
+                # depends on THAT server, not casinoplus.com, which is why this step can
+                # take far longer some runs than others - checking it directly by URL is
+                # both quicker and tells us clearly if the widget frame itself never showed
+                # up (vendor/network issue) vs. it loaded but the input took time to render.
+                for f in page.frames:
+                    if "client10.me" in f.url:
+                        known_widget_frame_seen = True
+                        try:
+                            inp = f.locator("#chat-input").first
+                            if inp.is_visible(timeout=800):
+                                chat_target = f
+                                chat_input = inp
+                                print(f"Found live chat input in known widget frame: {f.url}")
+                                break
+                        except Exception as e:
+                            log_error("Chat input check in known widget frame", e)
+                if chat_target:
+                    break
+
                 # Check frames
                 for f in page.frames:
                     for sel in ["#chat-input", "textarea", "input[placeholder*='message']", "div[contenteditable='true']", "[placeholder*='Type a message']", "[placeholder*='chat']"]:
@@ -437,7 +497,10 @@ try:
                         log_error(f"Chat iframe probe '{iframe_sel}'", e)
 
             if not chat_input:
-                raise TimeoutError("Could not locate active live chat input field after ~28 seconds.")
+                if known_widget_frame_seen:
+                    raise TimeoutError("Live chat widget frame (client10.me) loaded, but #chat-input never became visible inside it after ~64 seconds.")
+                else:
+                    raise TimeoutError("Live chat widget frame (client10.me) never loaded at all after ~64 seconds - likely a third-party outage/network issue, not a selector problem.")
 
             print("Typing message into chat input...")
             chat_input.click()
@@ -831,7 +894,11 @@ try:
 
             print("  Polling for green 'Success' status (refreshing page periodically)...")
             success_found = False
-            max_attempts = 25  # 25 attempts * 8 sec = ~3.3 minutes total
+            # Real per-attempt time is ~12-15s once you count the page reload itself,
+            # not just the 8s sleep - 25 attempts was actually running ~5 min, not the
+            # ~3.3 min the old comment claimed, and real GCash processing can run longer.
+            # 100 attempts gives roughly 20-25 min of real headroom before giving up.
+            max_attempts = 100
 
             for attempt in range(1, max_attempts + 1):
                 success_label = page.locator("span[class*='withdrawal-status-header_successLabel'], span:has-text('Success')").first

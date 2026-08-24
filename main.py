@@ -16,9 +16,11 @@ if not PHONE_NUMBER:
 
 # Import our wireless/USB ADB helper
 from otp_helper import fetch_otp
+from window_utils import arrange_recording_layout
 
 # Launch browser using SeleniumBase CDP (for Cloudflare handling)
 sb = sb_cdp.Chrome()
+arrange_recording_layout(sb)
 sb.goto("https://www.casinoplus.com/home/?popup=login")
 time.sleep(2)
 

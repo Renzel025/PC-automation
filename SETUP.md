@@ -89,14 +89,60 @@ want to understand or customize one piece.
 - **Was working, stopped after a reboot**: run `adb kill-server && adb start-server`, then `adb devices` again.
 - **Multiple devices connected and a command needs to target a specific one**: `adb -s <device_serial> shell ...` - get the serial from `adb devices`.
 
-### Wireless ADB (optional, no cable needed once paired)
+### Wireless ADB - two different methods, don't mix them up
+
+**Method 1: `adb tcpip` (needs a working USB connection first)**
 ```bash
-adb tcpip 5555                    # run once, while connected via USB
+adb tcpip 5555                    # run once, while connected via USB and already authorized
 adb connect <phone_ip_address>:5555
 ```
-The phone's IP is under Settings → About Phone → Status → IP Address. You'll need to redo `adb tcpip`/`adb connect` if the phone reboots or changes networks - USB stays more reliable for unattended scheduled runs.
+This is a dead end if USB is stuck on `unauthorized` - it needs USB already working to even run.
 
-## 5. Verifying everything together
+**Method 2: Wireless debugging pairing code (Android 11+, no USB ever needed)**
+1. Phone: Developer Options → **Wireless debugging** → enable it, then tap into it
+2. Tap **"Pair device with pairing code"** - shows a 6-digit code and an `IP:port`
+3. On the Mac:
+   ```bash
+   adb pair <ip>:<pairing_port>      # enter the 6-digit code when prompted
+   ```
+4. Back on the phone's Wireless debugging screen, note the (different) connection `IP:port`, then:
+   ```bash
+   adb connect <ip>:<connect_port>
+   ```
+This is the one that actually got things unstuck when USB pairing wouldn't show a prompt at all. Not every phone/Android build has this option - if "Wireless debugging" isn't in Developer Options, only Method 1 is available.
+
+The phone's IP is under Settings → About Phone → Status → IP Address. Redo pairing/connect if the phone reboots or changes networks - USB stays more reliable for unattended scheduled runs.
+
+### Gotcha: don't leave both USB and wireless connected at once
+```bash
+adb devices
+# List of devices attached
+# 2ML0225210000074      device
+# 10.16.248.229:5555    device
+```
+If `adb devices` shows two authorized devices like this, **every** `adb shell`/`adb push` command in `script.py` will fail with `error: more than one device/emulator`, since none of them specify `-s <serial>`. Disconnect one:
+```bash
+adb disconnect <ip>:5555
+```
+
+## 5. macOS permissions (required for launchd/scheduled runs)
+
+These block silently rather than erroring clearly, so they're easy to miss.
+For each: System Settings → Privacy & Security → the list below → click `+`,
+then press `Cmd+Shift+G` in the file picker to type the path directly (these
+are hidden system binaries, browsing to them normally won't work).
+
+| Permission | Add | Why |
+|---|---|---|
+| **Full Disk Access** | `/bin/bash` | Only needed if this project lives inside `~/Desktop`, `~/Documents`, or `~/Downloads` - those are TCC-protected, and a `launchd`-spawned `bash` has no access to them by default even though your own Terminal does. Symptom without it: `shell-init: error retrieving current directory: ... Operation not permitted`. Simplest fix is actually to put the project elsewhere (e.g. `~/PC-automation`) and skip this grant entirely. |
+| **Screen Recording** | `/opt/homebrew/bin/ffmpeg` | Without it, `ffmpeg -f avfoundation` hangs silently instead of failing - it never captures a frame, never writes the output file, but the process just sits there. Telltale sign: check `ps aux` for the ffmpeg process and look at its CPU time - ours showed **0.4 seconds of CPU used over 2+ hours** of "running", versus 30%+ CPU when actually recording. |
+| **Accessibility** | `/usr/bin/osascript` and `/bin/bash` | Needed for `window_utils.py`'s `position_scrcpy_window()`, which uses AppleScript's System Events to move the scrcpy window - and separately for PyAutoGUI's mouse/keyboard control during captcha solving. Symptom without it: `osascript is not allowed assistive access. (-1719)`. |
+
+Each of these has to be granted through the GUI - Apple deliberately blocks
+scripting any of them (a script silently granting itself Full Disk Access or
+Accessibility would defeat the entire point of asking first).
+
+## 6. Verifying everything together
 
 ```bash
 adb devices          # phone shows as "device"

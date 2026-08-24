@@ -20,5 +20,8 @@ top_up_transaction_history.png
 withdraw_status.png
 withdrawal_final_success.png
 
+# MCP Playwright tool artifacts (snapshots/console logs from ad-hoc debugging)
+.playwright-mcp/
+
 # macOS
 .DS_Store

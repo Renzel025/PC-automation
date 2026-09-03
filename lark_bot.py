@@ -350,6 +350,38 @@ class LarkBot:
         except Exception as e:
             print(f"[Lark] Warning: Failed to delete raw upload '{file_token}': {e}")
 
+    def _set_public_anyone_downloadable(self, file_token, file_type="file"):
+        """
+        Makes a Drive file open to anyone with the link, view + download, no
+        Lark account required. Best-effort; failures are logged, not raised,
+        since a permission-set failure shouldn't fail the whole upload.
+
+        Three fields have to agree, verified against Lark's own official
+        drive/v1/permissions/:token/public schema (larksuite/lark-openapi-mcp,
+        gen-tools/zod/drive_v1.ts):
+        - external_access=True: prerequisite for anyone outside this tenant to
+          use the link at all - link_share_entity's "anyone_*" values are only
+          honored when this is also true.
+        - link_share_entity="anyone_readable": anyone with the link can view.
+        - security_entity="anyone_can_view": this is specifically the
+          copy/print/export/download toggle, extended to everyone who can view.
+        """
+        try:
+            url = f"{LARK_BASE_URL}/open-apis/drive/v1/permissions/{file_token}/public"
+            headers = {"Authorization": f"Bearer {self.tenant_access_token}"}
+            payload = {
+                "external_access": True,
+                "link_share_entity": "anyone_readable",
+                "security_entity": "anyone_can_view",
+            }
+            res = requests.patch(url, headers=headers, params={"type": file_type}, json=payload, timeout=15).json()
+            if res.get("code") != 0:
+                print(f"[Lark] Warning: Failed to set public/download permissions on '{file_token}': {res.get('msg')}")
+            else:
+                print(f"[Lark] '{file_token}' set to anyone-with-link, downloadable.")
+        except Exception as e:
+            print(f"[Lark] Warning: Failed to set public/download permissions on '{file_token}': {e}")
+
     def _upload_all(self, file_path, file_name, file_size, folder_token, parent_type="wiki"):
         url = f"{LARK_BASE_URL}/open-apis/drive/v1/files/upload_all"
         headers = {
@@ -474,7 +506,13 @@ class LarkBot:
         video_link_text = f"[{video_name}](https://{LARK_DOMAIN}/file/{video_token})" if video_token else f"`{video_name or 'Uploaded to Video Folder'}`"
         excel_link_text = f"[{excel_name}]({excel_url})" if excel_token else f"`{excel_name or 'Updated'}`"
 
-        action_msg = "**Action Required:** Automation is done. Please proceed to test Manual EKYC." if status == "SUCCESS" else "**Action Required:** Automation encountered errors. Please check recording and Manual EKYC."
+        action_msg = (
+            "**Action Required:** Automation is done. Please proceed to test Manual EKYC.\n"
+
+            "**Please take note and watch the video to make sure it matches the given result.**\n"
+            "Download the video and upload it to the QA Drive.\n"
+            "Check the result sheet and paste the result if it is accurate.\n"
+        ) if status == "SUCCESS" else "**Action Required:** Automation encountered errors. Please check recording and Manual EKYC."
 
         elements = [
             {
@@ -555,7 +593,69 @@ class LarkBot:
             raise RuntimeError(f"[Lark] Failed to send chat message: {res_json.get('msg')} (code: {res_json.get('code')})")
 
         print(f"[Lark] Group chat notification sent successfully to {target_chat}!")
+
+        message_id = res_json.get("data", {}).get("message_id")
+        if message_id:
+            self._buzz_message(message_id, target_chat)
+
         return res_json
+
+    def _get_chat_member_ids(self, chat_id, id_type="open_id"):
+        """
+        Lists every human member of a chat (bot members are auto-filtered out by
+        the API itself) and returns their IDs in `id_type`. Paginated - Lark caps
+        each page, so this loops on page_token until the API stops returning one.
+        """
+        member_ids = []
+        page_token = None
+        headers = {"Authorization": f"Bearer {self.tenant_access_token}"}
+        while True:
+            params = {"member_id_type": id_type, "page_size": 100}
+            if page_token:
+                params["page_token"] = page_token
+            url = f"{LARK_BASE_URL}/open-apis/im/v1/chats/{chat_id}/members"
+            res = requests.get(url, headers=headers, params=params, timeout=15).json()
+            if res.get("code") != 0:
+                print(f"[Lark] Warning: Could not list chat members: {res.get('msg')}")
+                break
+            data = res.get("data", {})
+            member_ids.extend(m.get("member_id") for m in data.get("items", []) if m.get("member_id"))
+            page_token = data.get("page_token")
+            if not data.get("has_more") or not page_token:
+                break
+        return member_ids
+
+    def _buzz_message(self, message_id, chat_id):
+        """
+        Marks an already-sent message as urgent (Lark's "buzz") - pushes a
+        notification to each member's app that bypasses Do Not Disturb. Unlike a
+        normal chat post, this API has no "notify the whole chat" option; it only
+        accepts an explicit list of individual user IDs, so every human member of
+        the chat is looked up via _get_chat_member_ids() first. Best-effort:
+        failures are logged, never raised, since a missed buzz shouldn't fail the
+        whole notification.
+        """
+        try:
+            member_ids = self._get_chat_member_ids(chat_id, id_type="open_id")
+            if not member_ids:
+                print("[Lark] Warning: No chat members found to buzz.")
+                return
+            url = f"{LARK_BASE_URL}/open-apis/im/v1/messages/{message_id}/urgent_app"
+            headers = {"Authorization": f"Bearer {self.tenant_access_token}"}
+            # PATCH, not POST - confirmed against the live API: POST returns a flat,
+            # non-JSON 404 (no route registered), PATCH returns Lark's real response.
+            res = requests.patch(
+                url, headers=headers,
+                params={"user_id_type": "open_id"},
+                json={"user_id_list": member_ids},
+                timeout=15
+            ).json()
+            if res.get("code") != 0:
+                print(f"[Lark] Warning: Failed to buzz message '{message_id}': {res.get('msg')}")
+            else:
+                print(f"[Lark] Buzzed {len(member_ids)} chat member(s) for message '{message_id}'.")
+        except Exception as e:
+            print(f"[Lark] Warning: Failed to buzz message '{message_id}': {e}")
 
     def _send_webhook_notification(self, status="SUCCESS", shift_tab=None, excel_name=None, video_name=None, video_token=None, note=None):
         header_color = "green" if status == "SUCCESS" else "red"
@@ -636,6 +736,8 @@ class LarkBot:
         if video_path and os.path.exists(video_path) and self.video_folder_token:
             try:
                 video_token, _, _ = self.upload_file_to_drive(video_path, folder_token=self.video_folder_token)
+                if video_token:
+                    self._set_public_anyone_downloadable(video_token)
             except Exception as e:
                 print(f"[Lark] Warning: Video upload failed: {e}")
                 note = f"Note: Video upload error ({e}). " + (note or "")
@@ -649,6 +751,13 @@ class LarkBot:
                 excel_token, excel_doc_type, excel_delete_token = self._upload_daily_report(excel_path)
                 if excel_delete_token and shift_tab:
                     excel_sheet_id = self._get_sheet_id_for_tab(excel_delete_token, shift_tab)
+                if excel_delete_token:
+                    # Same wiki-display-vs-underlying-token distinction _get_sheet_id_for_tab
+                    # and _delete_file already rely on: the Permissions API is Drive-namespace,
+                    # so it needs delete_token (the real sheet object), not excel_token (the
+                    # wiki-mounted display token when doc_type == "wiki") - and always type
+                    # "sheet" regardless of doc_type, matching _delete_file's own usage above.
+                    self._set_public_anyone_downloadable(excel_delete_token, file_type="sheet")
             except Exception as e:
                 print(f"[Lark] Warning: Excel report upload failed: {e}")
 
@@ -673,6 +782,12 @@ if __name__ == "__main__":
     import sys
     video_file = sys.argv[1] if len(sys.argv) > 1 else None
     stat = sys.argv[2] if len(sys.argv) > 2 else "SUCCESS"
+    # run.sh captures the real wall-clock start/end of the whole workflow (before
+    # the recorder starts / after it stops) and passes them here - without this,
+    # both START TIME and END TIME fall back to whatever moment lark_bot.py itself
+    # happens to run, making them identical in the sheet.
+    start_time_arg = sys.argv[3] if len(sys.argv) > 3 else None
+    end_time_arg = sys.argv[4] if len(sys.argv) > 4 else None
 
     # script.py runs as a separate process and writes its real per-row results here,
     # since run.sh's own SUCCESS/FAIL only reflects whether that process crashed,
@@ -695,4 +810,11 @@ if __name__ == "__main__":
             print(f"[Lark] Warning: Could not read run results file: {e}")
 
     bot = LarkBot()
-    bot.process_automation_finish(video_path=video_file, status=stat, results_map=results_map, note=note)
+    bot.process_automation_finish(
+        video_path=video_file,
+        start_time=start_time_arg,
+        end_time=end_time_arg,
+        status=stat,
+        results_map=results_map,
+        note=note
+    )

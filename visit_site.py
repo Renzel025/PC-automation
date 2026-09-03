@@ -42,11 +42,29 @@ def type_url_with_suggestions():
         page.keyboard.press("Enter")
 
         # 5. Wait for network load and verify HTTP 200
+        # The typed-and-Enter step above can occasionally get submitted as a
+        # Google search instead of a direct navigation, landing on Google's own
+        # "unusual traffic" bot-check page (confirmed live: the address bar
+        # showed google.com/search?q=https://www.casinofortunegate...). That
+        # page keeps background requests alive, so it never reaches network-
+        # idle - which used to throw here and skip the direct re-navigation
+        # below entirely, leaving the browser stuck on Google's block page as
+        # the final state. Giving the networkidle wait its own try/except keeps
+        # that from swallowing the recovery: the explicit page.goto(target_url)
+        # below always runs regardless, which is what actually clears it - it's
+        # Google's own interstitial, not the target site, so navigating
+        # straight to the target again bypasses it entirely.
         try:
-            response = page.wait_for_load_state("networkidle", timeout=60000)
-            
-            # Navigate explicitly or grab the current response status
+            page.wait_for_load_state("networkidle", timeout=60000)
+        except Exception as e:
+            print(f"Networkidle wait note: {e}")
+
+        try:
             current_response = page.goto(target_url, wait_until="domcontentloaded")
+            if "google.com/sorry" in page.url:
+                print("Still on Google's bot-check page - refreshing once more...")
+                current_response = page.goto(target_url, wait_until="domcontentloaded")
+
             if current_response and current_response.status == 200:
                 print("HTTP 200 OK confirmed! Closing browser now...")
             else:

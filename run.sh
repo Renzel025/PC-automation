@@ -55,13 +55,13 @@ cleanup() {
         echo " Automation Finished Successfully!"
         echo " Updating daily sheet, uploading to folders, and notifying Lark..."
         echo "=========================================="
-        python lark_bot.py "$RECORDING_PATH" "SUCCESS"
+        python lark_bot.py "$RECORDING_PATH" "SUCCESS" "$START_TIME" "$END_TIME"
     else
         echo "=========================================="
         echo " [WARNING] Automation failed at stage: ${FAILED_STAGE:-'Unknown'} (Exit Code: $EXIT_CODE)"
         echo " Uploading recording & reporting failure to Lark..."
         echo "=========================================="
-        python lark_bot.py "$RECORDING_PATH" "FAIL"
+        python lark_bot.py "$RECORDING_PATH" "FAIL" "$START_TIME" "$END_TIME"
     fi
 
     rm -f "$LOCK_FILE"

@@ -1,0 +1,321 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CasinoPlus Automation Pipeline — System Map</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #f5f6f8;
+    --surface: #ffffff;
+    --border: #d7dbe3;
+    --text: #191c22;
+    --text-muted: #5a6272;
+    --text-faint: #8890a0;
+
+    --accent: #3452b4;
+    --accent-soft: #e7ecfb;
+
+    --band-startup: #5b6472; --band-startup-soft: #eceef2;
+    --band-suite: #7c3ac4;   --band-suite-soft: #f1e9fb;
+    --band-report: #0e7c86;  --band-report-soft: #e3f2f2;
+
+    --verify: #96701e;
+    --verify-soft: #faf1df;
+
+    /* fixed "device" palette — the phone card stays dark in both themes */
+    --phone-bg: #12141c;
+    --phone-bg-2: #1c2030;
+    --phone-text: #eef0f6;
+    --phone-text-muted: #939bb0;
+    --phone-border: #2b2f42;
+    --phone-accent: #3ddc97;
+    --phone-accent-soft: rgba(61,220,151,0.12);
+
+    --shadow: 0 1px 2px rgba(20,24,32,.06), 0 1px 1px rgba(20,24,32,.04);
+    --font-sans: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #14161c;
+      --surface: #1c1f27;
+      --border: #2b2f3a;
+      --text: #e7e9ee;
+      --text-muted: #9aa2b1;
+      --text-faint: #6d7484;
+
+      --accent: #8ba4f2;
+      --accent-soft: rgba(139,164,242,0.14);
+
+      --band-startup: #9aa2b1; --band-startup-soft: rgba(154,162,177,0.10);
+      --band-suite: #c39cf5;   --band-suite-soft: rgba(195,156,245,0.13);
+      --band-report: #57cdd0;  --band-report-soft: rgba(87,205,208,0.13);
+
+      --verify: #e6bd6c;
+      --verify-soft: rgba(230,189,108,0.12);
+
+      --shadow: 0 1px 2px rgba(0,0,0,.5), 0 1px 1px rgba(0,0,0,.3);
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #14161c;
+    --surface: #1c1f27;
+    --border: #2b2f3a;
+    --text: #e7e9ee;
+    --text-muted: #9aa2b1;
+    --text-faint: #6d7484;
+
+    --accent: #8ba4f2;
+    --accent-soft: rgba(139,164,242,0.14);
+
+    --band-startup: #9aa2b1; --band-startup-soft: rgba(154,162,177,0.10);
+    --band-suite: #c39cf5;   --band-suite-soft: rgba(195,156,245,0.13);
+    --band-report: #57cdd0;  --band-report-soft: rgba(87,205,208,0.13);
+
+    --verify: #e6bd6c;
+    --verify-soft: rgba(230,189,108,0.12);
+
+    --shadow: 0 1px 2px rgba(0,0,0,.5), 0 1px 1px rgba(0,0,0,.3);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+  }
+  body { padding: 32px 20px 56px; }
+  a { color: var(--accent); }
+
+  .page { max-width: 1280px; margin: 0 auto; }
+
+  header.intro {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 18px;
+  }
+  .eyebrow {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    letter-spacing: .09em;
+    text-transform: uppercase;
+    color: var(--accent);
+  }
+  h1 {
+    font-size: clamp(22px, 3.4vw, 28px);
+    font-weight: 700;
+    margin: 0;
+    text-wrap: balance;
+    letter-spacing: -0.01em;
+  }
+  .lede {
+    font-size: 14px;
+    color: var(--text-muted);
+    margin: 2px 0 0;
+  }
+
+  .diagram-frame {
+    background: var(--bg);
+    border-radius: 14px;
+    overflow-x: auto;
+  }
+  svg.flow {
+    display: block;
+    width: 100%;
+    height: auto;
+    min-width: 860px;
+  }
+
+  .zone-mac { fill: var(--surface); stroke: var(--accent); stroke-width: 2; }
+  .zone-out { fill: none; stroke: var(--band-report); stroke-width: 1.5; stroke-dasharray: 6 4; }
+  .zone-label { font-family: var(--font-mono); font-weight: 700; font-size: 12px; letter-spacing: .05em; text-transform: uppercase; }
+  .zone-label.mac { fill: var(--accent); }
+  .zone-label.out { fill: var(--band-report); }
+  .zone-meta { font-family: var(--font-mono); font-size: 10.5px; fill: var(--text-faint); }
+
+  .card { fill: var(--surface); stroke: var(--border); stroke-width: 1.5; }
+  .card-title { font-family: var(--font-mono); font-weight: 700; font-size: 14.5px; fill: var(--text); }
+  .card-sans-title { font-family: var(--font-sans); font-weight: 700; font-size: 14px; fill: var(--text); }
+  .card-sub { font-family: var(--font-mono); font-size: 10.5px; fill: var(--text-faint); }
+  .card-bullet { font-family: var(--font-sans); font-size: 11px; fill: var(--text-muted); }
+
+  .pill-tag-bg { fill: var(--accent-soft); }
+  .pill-tag-text { font-family: var(--font-mono); font-weight: 700; font-size: 9px; letter-spacing: .04em; fill: var(--accent); text-anchor: middle; }
+  .pill-tag-bg.suite { fill: var(--band-suite-soft); }
+  .pill-tag-text.suite { fill: var(--band-suite); }
+
+  .helper-pill { fill: var(--bg); stroke: var(--border); }
+  .helper-pill-text { font-family: var(--font-mono); font-size: 10.5px; fill: var(--text-muted); text-anchor: middle; }
+
+  .badge-startup { fill: var(--band-startup-soft); stroke: var(--band-startup); }
+  .badge-report { fill: var(--band-report-soft); stroke: var(--band-report); }
+  .badge-label { font-family: var(--font-mono); font-weight: 700; font-size: 10px; letter-spacing: .05em; }
+  .badge-label.startup { fill: var(--band-startup); }
+  .badge-label.report { fill: var(--band-report); }
+  .badge-title { font-family: var(--font-sans); font-weight: 600; font-size: 11.5px; fill: var(--text); }
+  .badge-sub { font-family: var(--font-sans); font-size: 10px; fill: var(--text-muted); }
+
+  .verify-card { fill: var(--verify-soft); stroke: var(--verify); stroke-width: 1.5; stroke-dasharray: 5 3; }
+  .verify-title { fill: var(--verify); }
+
+  .phone-card { fill: var(--phone-bg); }
+  .phone-title { font-family: var(--font-sans); font-weight: 700; font-size: 15px; fill: var(--phone-text); }
+  .phone-sub { font-family: var(--font-sans); font-size: 11px; fill: var(--phone-text-muted); }
+  .phone-label { font-family: var(--font-mono); font-size: 10px; letter-spacing: .07em; fill: var(--phone-text-muted); text-transform: uppercase; }
+  .phone-pill { fill: var(--phone-bg-2); }
+  .phone-pill-title { font-family: var(--font-sans); font-weight: 600; font-size: 12.5px; fill: var(--phone-text); }
+  .phone-pill-sub { font-family: var(--font-mono); font-size: 10px; fill: var(--phone-text-muted); }
+  .phone-note { font-family: var(--font-sans); font-size: 10.5px; font-style: italic; fill: var(--phone-text-muted); }
+  .phone-footer { fill: var(--phone-accent-soft); stroke: var(--phone-accent); }
+  .phone-footer-title { font-family: var(--font-mono); font-weight: 700; font-size: 11.5px; fill: var(--phone-accent); }
+  .phone-footer-sub { font-family: var(--font-sans); font-size: 9.5px; fill: var(--phone-text-muted); }
+  .phone-divider { stroke: var(--phone-border); }
+
+  .arrow-main { stroke: var(--text-faint); stroke-width: 1.75; fill: none; }
+  .hop-circle { fill: var(--surface); stroke: var(--text-faint); stroke-width: 1.5; }
+  .hop-num { font-family: var(--font-mono); font-weight: 700; font-size: 10.5px; fill: var(--text-muted); text-anchor: middle; }
+  .hop-label { font-family: var(--font-mono); font-size: 10px; fill: var(--text-faint); text-anchor: middle; }
+
+  footer.note { margin-top: 18px; font-size: 13px; color: var(--text-faint); }
+  footer.note a { color: var(--text-muted); }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header class="intro">
+    <div class="eyebrow">PC-automation · CasinoPlus Automation Pipeline</div>
+    <h1>System map</h1>
+    <p class="lede">What talks to what, and over which channel, during one run.</p>
+  </header>
+
+  <div class="diagram-frame">
+    <svg class="flow" viewBox="0 0 1280 620" role="img" aria-label="System map: the Android phone (GCash app, SMS inbox) connects to your Mac over adb; the Mac runs run.sh (orchestrator, lock guard, recorder) and main.py plus script.py (SeleniumBase and Playwright browser automation, with otp_helper, window_utils, ai_verify, and sheet_updater helpers), scheduled by launchd every 2 hours; the Mac reaches out to three external services: CasinoPlus.com behind Cloudflare, the Lark Open Platform for uploads and chat notifications, and optionally the local claude -p CLI as a second-opinion screenshot verifier.">
+      <defs>
+        <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M0,0 L8,4 L0,8 Z" fill="context-stroke"></path>
+        </marker>
+        <marker id="arrowRev" viewBox="0 0 8 8" refX="1" refY="4" markerWidth="6.5" markerHeight="6.5" orient="auto">
+          <path d="M8,0 L0,4 L8,8 Z" fill="context-stroke"></path>
+        </marker>
+      </defs>
+
+      <!-- ============ PHONE (dark card) ============ -->
+      <rect class="phone-card" x="24" y="24" width="250" height="560" rx="18"></rect>
+      <text class="phone-title" x="44" y="64">Android Phone</text>
+      <text class="phone-sub" x="44" y="82">paired via adb</text>
+      <line class="phone-divider" x1="44" y1="96" x2="254" y2="96"></line>
+
+      <text class="phone-label" x="44" y="118">Talks to</text>
+      <rect class="phone-pill" x="44" y="130" width="210" height="56" rx="10"></rect>
+      <text class="phone-pill-title" x="60" y="152">GCash app</text>
+      <text class="phone-pill-sub" x="60" y="170">payments · MPIN · scan QR</text>
+
+      <rect class="phone-pill" x="44" y="198" width="210" height="56" rx="10"></rect>
+      <text class="phone-pill-title" x="60" y="220">SMS inbox</text>
+      <text class="phone-pill-sub" x="60" y="238">OTP source for login</text>
+
+      <text class="phone-note" x="44" y="284">Screen is mirrored via scrcpy</text>
+      <text class="phone-note" x="44" y="300">for the recording only —</text>
+      <text class="phone-note" x="44" y="316">adb is what actually controls it.</text>
+
+      <rect class="phone-footer" x="44" y="520" width="210" height="44" rx="10"></rect>
+      <text class="phone-footer-title" x="60" y="539">adb devices</text>
+      <text class="phone-footer-sub" x="60" y="554">USB cable, or Wireless pairing</text>
+
+      <!-- ============ ARROW 1: phone <-> mac ============ -->
+      <line class="arrow-main" x1="276" y1="300" x2="328" y2="300" marker-end="url(#arrow)" marker-start="url(#arrowRev)"></line>
+      <circle class="hop-circle" cx="302" cy="282" r="11"></circle>
+      <text class="hop-num" x="302" y="286">1</text>
+      <text class="hop-label" x="302" y="322">adb</text>
+
+      <!-- ============ MAC ZONE ============ -->
+      <rect class="zone-mac" x="330" y="24" width="480" height="560" rx="18"></rect>
+      <text class="zone-label mac" x="350" y="54">Your Mac · PC-automation</text>
+      <text class="zone-meta" x="790" y="54" text-anchor="end">launchd every 2h · or ./run.sh</text>
+
+      <!-- sub A: run.sh -->
+      <rect class="card" x="350" y="76" width="440" height="130" rx="12"></rect>
+      <text class="card-title" x="370" y="104">run.sh</text>
+      <rect class="pill-tag-bg" x="670" y="88" width="104" height="22" rx="11"></rect>
+      <text class="pill-tag-text" x="722" y="103">ORCHESTRATOR</text>
+      <text class="card-bullet" x="370" y="128">• Lock file guard — refuses overlapping runs</text>
+      <text class="card-bullet" x="370" y="146">• Starts/stops the ffmpeg screen recorder</text>
+      <text class="card-bullet" x="370" y="164">• Runs the 3 scripts below, in order</text>
+      <text class="card-bullet" x="370" y="182">• cleanup trap — always fires, reports the outcome</text>
+
+      <line class="arrow-main" x1="570" y1="206" x2="570" y2="224" marker-end="url(#arrow)"></line>
+
+      <!-- sub B: main.py + script.py -->
+      <rect class="card" x="350" y="226" width="440" height="190" rx="12"></rect>
+      <text class="card-title" x="370" y="254">main.py → script.py</text>
+      <rect class="pill-tag-bg suite" x="570" y="238" width="204" height="22" rx="11"></rect>
+      <text class="pill-tag-text suite" x="672" y="253">SELENIUMBASE + PLAYWRIGHT</text>
+      <text class="card-bullet" x="370" y="276">Drives login, deposit, withdrawal &amp; live chat</text>
+      <text class="card-bullet" x="370" y="292">through one CDP-connected Chrome session</text>
+
+      <rect class="helper-pill" x="370" y="308" width="195" height="32" rx="8"></rect>
+      <text class="helper-pill-text" x="468" y="328">otp_helper.py</text>
+      <rect class="helper-pill" x="575" y="308" width="195" height="32" rx="8"></rect>
+      <text class="helper-pill-text" x="673" y="328">window_utils.py</text>
+      <rect class="helper-pill" x="370" y="350" width="195" height="32" rx="8"></rect>
+      <text class="helper-pill-text" x="468" y="370">ai_verify.py</text>
+      <rect class="helper-pill" x="575" y="350" width="195" height="32" rx="8"></rect>
+      <text class="helper-pill-text" x="673" y="370">sheet_updater.py</text>
+
+      <!-- badges -->
+      <rect class="badge-startup" x="350" y="452" width="210" height="64" rx="12"></rect>
+      <text class="badge-label startup" x="366" y="472">LAUNCHD</text>
+      <text class="badge-title" x="366" y="490">com.pcweb.automation.plist</text>
+      <text class="badge-sub" x="366" y="506">every 2h · 00:00–22:00</text>
+
+      <rect class="badge-report" x="580" y="452" width="210" height="64" rx="12"></rect>
+      <text class="badge-label report" x="596" y="472">OPTIONAL</text>
+      <text class="badge-title" x="596" y="490">scrcpy phone mirror</text>
+      <text class="badge-sub" x="596" y="506">→ ffmpeg → recordings/*.mp4</text>
+
+      <!-- ============ ARROW 2: mac -> outbound ============ -->
+      <line class="arrow-main" x1="812" y1="300" x2="864" y2="300" marker-end="url(#arrow)"></line>
+      <circle class="hop-circle" cx="838" cy="282" r="11"></circle>
+      <text class="hop-num" x="838" y="286">2</text>
+      <text class="hop-label" x="838" y="322">egress</text>
+
+      <!-- ============ OUTBOUND ZONE ============ -->
+      <rect class="zone-out" x="866" y="24" width="390" height="560" rx="18"></rect>
+      <text class="zone-label out" x="886" y="54">Outbound · External services</text>
+
+      <rect class="card" x="886" y="76" width="350" height="130" rx="12"></rect>
+      <text class="card-sans-title" x="902" y="102">CasinoPlus.com</text>
+      <text class="card-sub" x="902" y="118">casino web app</text>
+      <text class="card-bullet" x="902" y="140">• Cloudflare Turnstile (auto-solve / GUI click)</text>
+      <text class="card-bullet" x="902" y="158">• Login · deposit · withdrawal · live chat</text>
+
+      <rect class="card" x="886" y="226" width="350" height="130" rx="12"></rect>
+      <text class="card-sans-title" x="902" y="252">Lark Open Platform</text>
+      <text class="card-sub" x="902" y="268">open.larksuite.com</text>
+      <text class="card-bullet" x="902" y="290">• Drive: video + results-sheet upload</text>
+      <text class="card-bullet" x="902" y="308">• IM: report card → group chat</text>
+
+      <rect class="verify-card" x="886" y="376" width="350" height="130" rx="12"></rect>
+      <text class="card-sans-title verify-title" x="902" y="402">Anthropic (optional)</text>
+      <text class="card-sub" x="902" y="418">claude -p CLI · runs locally</text>
+      <text class="card-bullet" x="902" y="440">• Screenshot judge: PASS / FAIL</text>
+      <text class="card-bullet" x="902" y="458">• Only when a DOM check is ambiguous</text>
+
+    </svg>
+  </div>
+
+  <footer class="note">
+    See <a href="README.md">README.md</a> for the full run-by-run walkthrough and setup instructions, and <a href="SETUP.md">SETUP.md</a> for dependency/ADB details.
+  </footer>
+
+</div>
+</body>
+</html>

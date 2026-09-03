@@ -17,6 +17,7 @@ if not PHONE_NUMBER:
 # Import our wireless/USB ADB helper
 from otp_helper import fetch_otp
 from window_utils import arrange_recording_layout
+from cloudflare_utils import solve_cloudflare
 
 # Launch browser using SeleniumBase CDP (for Cloudflare handling)
 sb = sb_cdp.Chrome()
@@ -40,10 +41,7 @@ try:
 
     # STEP B: Solve Initial Cloudflare Captcha
     print("2. Solving initial Cloudflare Captcha...")
-    try:
-        sb.solve_captcha()
-    except Exception:
-        sb.uc_gui_click_captcha()
+    solve_cloudflare(sb)
 
     print("Cloudflare Captcha passed!")
     time.sleep(1)

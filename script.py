@@ -8,6 +8,8 @@ from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
 from seleniumbase import sb_cdp
 from window_utils import arrange_recording_layout
+from ai_verify import ai_verify_screenshot
+from cloudflare_utils import solve_cloudflare
 
 # Load environment variables from .env file
 load_dotenv()
@@ -46,6 +48,16 @@ RESULTS_MAP = {
 ERROR_DETAILS = []
 RESULTS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "downloaded_files", "last_run_results.json")
 
+class GCashIntegrityBlocked(Exception):
+    """
+    Raised when GCash's own device-integrity check refuses to run because USB
+    debugging / Developer Options are enabled - the exact adb-drivable state this
+    pipeline requires to control the phone at all. Newer GCash builds (6.02.1+,
+    seen 2026-08) added this check; it is a structural conflict, not a flaky
+    selector, so it is handled as its own outcome (MANUAL) rather than FAIL.
+    """
+
+
 # ==========================================
 # ADB HELPER FUNCTIONS
 # ==========================================
@@ -56,28 +68,41 @@ def get_gcash_xml():
     out = subprocess.run(["adb", "shell", "cat", "/storage/emulated/0/window_dump.xml"], capture_output=True, text=True)
     return out.stdout.lower()
 
-def wait_for_gcash_ready(max_wait=30, poll_interval=2):
+def wait_for_gcash_ready(max_wait=45, poll_interval=2, stable_reads=2):
     """
     Polls the GCash screen until it reaches a recognizable state (home screen,
     login/PIN prompt, or an inactivity popup) instead of sleeping a fixed
     duration. A cold start with a splash screen or ads can take much longer
     than a fixed sleep budget, which otherwise gets misread as "needs login".
+
+    Requires the same recognizable state to show up on `stable_reads`
+    consecutive polls before trusting it - confirmed live: checking
+    immediately after launch (elapsed=0, no settle time at all) could catch
+    GCash still mid-transition, where the accessibility tree already carried a
+    marker (e.g. "mpin") before the screen had actually finished loading and
+    settling, so the caller ("is_already_home"/MPIN entry) acted on a stale,
+    still-loading read instead of GCash's real, settled screen.
     """
     elapsed = 0
     xml_data = ""
+    consecutive_matches = 0
     known_markers = [
         "available balance", "wallet", "send money",  # home screen
         "mpin", "log in", "login",                    # login/PIN prompt
         "ok", "log out", "session expired",           # inactivity popup
     ]
     while elapsed < max_wait:
-        xml_data = get_gcash_xml()
-        if any(marker in xml_data for marker in known_markers):
-            print(f"  [ADB] GCash reached a recognizable state after {elapsed}s.")
-            return xml_data
-        print(f"  [ADB] GCash still loading... ({elapsed}s/{max_wait}s)")
         time.sleep(poll_interval)
         elapsed += poll_interval
+        xml_data = get_gcash_xml()
+        if any(marker in xml_data for marker in known_markers):
+            consecutive_matches += 1
+            if consecutive_matches >= stable_reads:
+                print(f"  [ADB] GCash reached a stable, recognizable state after {elapsed}s.")
+                return xml_data
+        else:
+            consecutive_matches = 0
+        print(f"  [ADB] GCash still loading... ({elapsed}s/{max_wait}s)")
     print(f"  [ADB] Warning: GCash did not reach a recognizable state within {max_wait}s, proceeding with last known screen anyway.")
     return xml_data
 
@@ -87,27 +112,34 @@ def adb_click_text(target_text, exact=False, bottom_only=False):
         subprocess.run(["adb", "shell", "uiautomator", "dump", "/storage/emulated/0/window_dump.xml"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         out = subprocess.run(["adb", "shell", "cat", "/storage/emulated/0/window_dump.xml"], capture_output=True, text=True)
         xml_data = out.stdout
-        
-        matches = list(re.finditer(r'(?:text|content-desc)="([^"]*?)".*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml_data))
-        
-        if bottom_only:
-            matches.reverse()
 
+        matches = list(re.finditer(r'(?:text|content-desc)="([^"]*?)".*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml_data))
+
+        candidates = []
         for match in matches:
             text_found = match.group(1).strip()
             is_match = (text_found.lower() == target_text.lower()) if exact else (target_text.lower() in text_found.lower() and text_found != "")
-                    
             if is_match:
                 x = (int(match.group(2)) + int(match.group(4))) // 2
                 y = (int(match.group(3)) + int(match.group(5))) // 2
-                
-                if bottom_only and y < 1500:
-                    continue
+                candidates.append((x, y, text_found))
 
-                print(f"  [ADB] Found '{text_found}', tapping at: {x}, {y}")
-                subprocess.run(["adb", "shell", "input", "tap", str(x), str(y)])
-                return True
-        return False
+        if not candidates:
+            return False
+
+        if bottom_only:
+            # The bottommost matching occurrence on THIS screen, not an absolute
+            # pixel cutoff - a fixed y threshold tuned for one device's screen
+            # height guaranteed a miss on a shorter one (confirmed live: the real
+            # bottom-nav "QR" icon sat at y=1471 on a 1600px-tall screen, below
+            # the old 1500 cutoff, on every single run on this device).
+            x, y, text_found = max(candidates, key=lambda c: c[1])
+        else:
+            x, y, text_found = candidates[0]
+
+        print(f"  [ADB] Found '{text_found}', tapping at: {x}, {y}")
+        subprocess.run(["adb", "shell", "input", "tap", str(x), str(y)])
+        return True
     except Exception as e:
         print(f"  [ADB] Error searching for text: {e}")
         return False
@@ -138,6 +170,126 @@ def adb_click_pin_digit(digit):
         return False
     except Exception as e:
         print(f"  [ADB] Error clicking PIN digit: {e}")
+        return False
+
+# The coordinate fallbacks in the GCash flow were originally hardcoded pixels
+# tuned on one handset (1080x2340 @ 480dpi = 360x780dp). Swapping to a Redmi 13C
+# (720x1600 @ 320dpi = 360x800dp) left three of the five taps BELOW the bottom of
+# the screen, where `input tap` silently swallows them - the run still "passed"
+# while doing nothing on the phone. GCash lays out in dp and both handsets are
+# 360dp wide, so fallbacks are stored as dp and converted to this device's pixels
+# at runtime instead.
+REFERENCE_DEVICE = (1080, 2340, 480)  # what the dp values below were derived from
+_screen_metrics = None
+
+def get_screen_metrics():
+    """
+    Reads this phone's pixel dimensions and density once via adb, so coordinate
+    fallbacks can be expressed in density-independent pixels instead of raw pixels
+    tuned to one specific handset. Falls back to REFERENCE_DEVICE if adb can't be
+    read, which keeps the old behaviour rather than tapping (0, 0).
+    Returns (width_px, height_px, density_dpi).
+    """
+    global _screen_metrics
+    if _screen_metrics is not None:
+        return _screen_metrics
+
+    width = height = density = None
+    try:
+        size_out = subprocess.run(["adb", "shell", "wm", "size"], capture_output=True, text=True, timeout=10).stdout
+        size_match = re.search(r"(\d+)x(\d+)", size_out)
+        if size_match:
+            width, height = int(size_match.group(1)), int(size_match.group(2))
+
+        density_out = subprocess.run(["adb", "shell", "wm", "density"], capture_output=True, text=True, timeout=10).stdout
+        density_match = re.search(r"(\d+)", density_out)
+        if density_match:
+            density = int(density_match.group(1))
+    except Exception as e:
+        print(f"  [ADB] Warning: could not read screen metrics: {type(e).__name__}: {e}")
+
+    if not width or not height or not density:
+        width, height, density = REFERENCE_DEVICE
+        print(f"  [ADB] Screen metrics unreadable; assuming reference device {width}x{height} @ {density}dpi.")
+    else:
+        print(f"  [ADB] Screen: {width}x{height} @ {density}dpi "
+              f"({round(width * 160 / density)}x{round(height * 160 / density)}dp).")
+
+    _screen_metrics = (width, height, density)
+    return _screen_metrics
+
+def adb_tap_dp(x_dp, y_dp, label):
+    """
+    Coordinate-fallback tap expressed in dp, converted to this phone's pixels using
+    its live density. Refuses to tap outside the screen and says so loudly: an
+    off-screen `input tap` is accepted and discarded by Android with no error, so
+    without this check a wrong-resolution fallback is indistinguishable from a
+    successful one in the logs. Returns True only if a tap was actually sent.
+    """
+    width, height, density = get_screen_metrics()
+    x = int(round(x_dp * density / 160))
+    y = int(round(y_dp * density / 160))
+
+    if not (0 <= x < width and 0 <= y < height):
+        print(f"  [ADB] SKIPPED '{label}' fallback tap: ({x}, {y}) is outside {width}x{height}. "
+              f"Re-tune this coordinate for this device.")
+        return False
+
+    print(f"  [ADB] Fallback tap '{label}' at ({x}, {y}) [{x_dp}x{y_dp}dp].")
+    subprocess.run(["adb", "shell", "input", "tap", str(x), str(y)])
+    return True
+
+def adb_click_first_picker_tile():
+    """
+    Taps the newest (top-left) thumbnail in Android's system Photo Picker
+    (com.google.android.photopicker), used to select the freshly-pushed QR image
+    when adb_click_text("top_up_qr") can't find it - this picker's grid tiles
+    expose no `text`/`content-desc` with the filename at all, so no amount of
+    text-matching will ever find it; confirmed against a live uiautomator dump.
+    A static coordinate (px or dp) is equally unreliable here: the grid's start
+    position shifts with picker chrome that isn't fixed (e.g. the dismissible
+    "Choose a cloud media app" banner), so the same coordinate can land on a
+    different tile - or no tile at all - between two picker opens on the same
+    device. This instead finds the real grid tiles from the current dump: they're
+    the only clickable nodes that are roughly square and wider than the small
+    square UI controls (tab icons, the drag handle) elsewhere on the picker
+    screen, and they tile edge-to-edge in a fixed-width grid unlike the picker's
+    other buttons. Picking topmost-then-leftmost among those gets the newest item,
+    since the picker sorts newest-first and fills left-to-right, top-to-bottom -
+    which is where the pushed QR image actually lands (confirmed against a real
+    device: it was the true top-left tile even when a stale fixed coordinate
+    landed on the second tile instead).
+    """
+    try:
+        subprocess.run(["adb", "shell", "uiautomator", "dump", "/storage/emulated/0/window_dump.xml"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        out = subprocess.run(["adb", "shell", "cat", "/storage/emulated/0/window_dump.xml"], capture_output=True, text=True)
+        xml_data = out.stdout
+
+        tiles = []
+        for tag in re.finditer(r'<node[^>]*>', xml_data):
+            tag = tag.group(0)
+            if 'clickable="true"' not in tag:
+                continue
+            bounds_match = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', tag)
+            if not bounds_match:
+                continue
+            x1, y1, x2, y2 = map(int, bounds_match.groups())
+            width, height = x2 - x1, y2 - y1
+            if width > 150 and abs(width - height) < 20:
+                tiles.append((y1, x1, x2, y2))
+
+        if not tiles:
+            print("  [ADB] No picker grid tiles found in the current screen dump.")
+            return False
+
+        tiles.sort()
+        y1, x1, x2, y2 = tiles[0]
+        x, y = (x1 + x2) // 2, (y1 + y2) // 2
+        print(f"  [ADB] Found {len(tiles)} picker grid tile(s); tapping newest (top-left) at ({x}, {y}).")
+        subprocess.run(["adb", "shell", "input", "tap", str(x), str(y)])
+        return True
+    except Exception as e:
+        print(f"  [ADB] Error locating picker grid tile: {e}")
         return False
 
 def adb_dismiss_gcash_advisories():
@@ -243,11 +395,7 @@ try:
 
     # STEP B: Solve Initial Cloudflare Captcha
     print("2. Solving initial Cloudflare Captcha...")
-    try:
-        sb.solve_captcha()
-    except Exception as e:
-        log_error("Initial captcha auto-solve failed, falling back to GUI click", e)
-        sb.uc_gui_click_captcha()
+    solve_cloudflare(sb)
 
     print("Cloudflare Captcha passed!")
     time.sleep(1)
@@ -321,14 +469,35 @@ try:
 
             page.wait_for_timeout(1000)
             print("Solving Call Back Cloudflare Captcha...")
-            try:
-                sb.solve_captcha()
-            except Exception as e:
-                log_error("Call Back captcha auto-solve failed, falling back to GUI click", e)
+
+            def _redo_callback_form(sb):
+                # A reload wipes the Call Back modal and typed phone number, so a
+                # retry has to redo those before the next captcha attempt - the
+                # captcha itself can't be re-solved in place after a reload.
+                print("  [Cloudflare] Re-opening Call Back form after reload...")
                 try:
-                    sb.uc_gui_click_captcha()
-                except Exception as err:
-                    log_error("Call Back captcha GUI click fallback failed", err)
+                    support_icon_retry = page.locator("div[class*='support'], img[src*='support'], .support-icon, [aria-label*='Support']").first
+                    support_icon_retry.wait_for(state="visible", timeout=5000)
+                    support_icon_retry.click(force=True)
+                except Exception as e:
+                    log_error("Re-clicking support icon after Cloudflare reload", e)
+
+                page.wait_for_timeout(2500)
+
+                try:
+                    callback_btn_retry = page.get_by_role("button", name="Call Back", exact=False).first
+                    callback_btn_retry.wait_for(state="visible", timeout=12000)
+                    callback_btn_retry.click(force=True)
+
+                    page.wait_for_timeout(1500)
+                    phone_input_retry = page.locator("input[placeholder*='Phone number']").first
+                    phone_input_retry.wait_for(state="visible", timeout=8000)
+                    phone_input_retry.click()
+                    phone_input_retry.press_sequentially(str(CALLBACK_PHONE), delay=40)
+                except Exception as e:
+                    log_error("Re-filling Call Back form after Cloudflare reload", e)
+
+            solve_cloudflare(sb, before_retry=_redo_callback_form)
 
             page.wait_for_timeout(2000)
             print("Clicking CONFIRM button...")
@@ -656,7 +825,28 @@ try:
             print("  [ADB] Waiting for GCash to finish loading...")
             xml_data = wait_for_gcash_ready()
 
-            is_already_home = ("available balance" in xml_data or "wallet" in xml_data or "send money" in xml_data)
+            integrity_markers = ["not secure", "developer option", "unknown source"]
+            if any(marker in xml_data for marker in integrity_markers):
+                print("  [ADB] GCash's device-integrity check is blocking this phone "
+                      "(USB debugging / Developer Options detected). Cannot proceed automatically.")
+                subprocess.run(["adb", "shell", "am", "force-stop", "com.globe.gcash.android"])
+                raise GCashIntegrityBlocked(
+                    "GCash refused to run with USB debugging/Developer Options enabled - this pipeline "
+                    "needs those on to drive the phone at all, so the two requirements are mutually "
+                    "exclusive. The deposit must be completed manually on this phone for this run."
+                )
+
+            # "mpin"/"login" markers take priority over home markers when both are
+            # present in the same snapshot - confirmed live: wait_for_gcash_ready's
+            # debounce only confirms SOME known marker was stable, it doesn't stop a
+            # stray leftover home-screen fragment from riding along in the same
+            # snapshot as the real, correctly-matched MPIN lock screen. A real MPIN
+            # prompt ("Enter your MPIN", the numeric keypad) is a far more specific,
+            # unambiguous signal than a bare "wallet"/"send money" substring, which
+            # can appear as leftover/underlying content even while the lock screen is
+            # genuinely showing on top of it.
+            needs_login = ("mpin" in xml_data or "log in" in xml_data or "login" in xml_data)
+            is_already_home = not needs_login and ("available balance" in xml_data or "wallet" in xml_data or "send money" in xml_data)
 
             if is_already_home:
                 print("  [ADB] GCash is ALREADY logged in and on the Home screen!")
@@ -688,7 +878,7 @@ try:
                 adb_dismiss_gcash_advisories()
                 if not adb_click_text("QR", exact=True, bottom_only=True):
                     print("  [ADB] Falling back to bottom-center QR icon coordinates...")
-                    subprocess.run(["adb", "shell", "input", "tap", "540", "2150"])
+                    adb_tap_dp(180, 717, "QR bottom-nav icon")
             
             time.sleep(3)
 
@@ -702,16 +892,30 @@ try:
                 
                 print("Selecting 'top_up_qr.png' directly from file picker list...")
                 if not adb_click_text("top_up_qr"):
-                    print("  [ADB] Text detection missed, falling back to file position...")
-                    subprocess.run(["adb", "shell", "input", "tap", "350", "950"])
-                
-                time.sleep(4)
+                    print("  [ADB] Text detection missed, falling back to grid-tile detection...")
+                    adb_click_first_picker_tile()
+
+                time.sleep(1)
+
+                # The picker's multi-select mode (confirmed on this device: shows
+                # "N photos or videos selected" + Done/Preview) needs an explicit
+                # Done tap to confirm the selection and hand control back to GCash -
+                # without this, the picker just sits there with the right photo
+                # highlighted, and every step after this one runs against the still-
+                # open picker instead of GCash, landing wherever a coordinate fallback
+                # happens to land (confirmed: this is what walked into the picker's
+                # own "Choose app" cloud-media-provider banner button on a real run).
+                print("  [ADB] Confirming picker selection via 'Done'...")
+                if not adb_click_text("Done", exact=True):
+                    print("  [ADB] 'Done' not found - picker may have already closed (e.g. single-select mode).")
+
+                time.sleep(3)
 
                 print("  [ADB] Checking for partner redirection consent modal...")
                 if adb_click_text("Agree", exact=True):
                     print("  [ADB] 'Agree' clicked successfully!")
                 else:
-                    subprocess.run(["adb", "shell", "input", "tap", "540", "1720"])
+                    adb_tap_dp(180, 573, "partner consent Agree")
                     print("  [ADB] Tapped coordinates for 'Agree' button.")
 
                 print("  [ADB] Waiting for Cloudflare verification screen...")
@@ -721,7 +925,7 @@ try:
                     print("  [ADB] Clicked 'Verify you are human' checkbox via text detection.")
                 else:
                     print("  [ADB] Falling back to coordinate tap for Cloudflare checkbox...")
-                    subprocess.run(["adb", "shell", "input", "tap", "180", "1110"])
+                    adb_tap_dp(60, 370, "Cloudflare human checkbox")
 
                 print("  [ADB] Waiting for Cloudflare verification to complete...")
                 time.sleep(8)
@@ -730,7 +934,7 @@ try:
                 if not adb_click_text("PAY PHP", exact=False):
                     if not adb_click_text("PAY", exact=False):
                         print("  [ADB] Dynamic text missing, tapping PAY button coordinate fallback...")
-                        subprocess.run(["adb", "shell", "input", "tap", "540", "1850"])
+                        adb_tap_dp(180, 617, "PAY button")
                 
                 print("Payment submission completed!")
                 time.sleep(5)
@@ -743,8 +947,19 @@ try:
             print("GCash app successfully closed!")
             time.sleep(1)
 
+        except GCashIntegrityBlocked as e:
+            print(f"Top up test skipped: {e}")
+            RESULTS_MAP[23] = "MANUAL"
+            RESULTS_MAP[24] = "MANUAL"
+            RESULTS_MAP[25] = "MANUAL"
+            ERROR_DETAILS.append(f"Top up - manual deposit needed: {e}")
+
         except Exception as e:
             print(f"Top up test sequence note: {e}")
+            RESULTS_MAP[23] = "FAIL"
+            RESULTS_MAP[24] = "FAIL"
+            RESULTS_MAP[25] = "FAIL"
+            ERROR_DETAILS.append(f"Top up error: {e}")
 
         # STEP H: VERIFY TOP-UP TRANSACTION HISTORY (EXACT MODAL FILTERING)
         print("10. Returning to CasinoPlus to verify transaction history...")
@@ -810,16 +1025,42 @@ try:
             page.screenshot(path="top_up_transaction_history.png")
             print("  Transaction history screenshot saved as 'top_up_transaction_history.png'.")
 
-            success_status = page.locator("text=Success, span:has-text('Success'), div:has-text('Success')").first
-            if success_status.is_visible(timeout=5000):
-                print("\n=======================================================")
-                print("[VERIFICATION SUCCESS] Top Up Transaction Status is: SUCCESS")
-                print("=======================================================\n")
+            # A generic "text=Success" selector match was tried here before and dropped:
+            # this modal has a summary card (e.g. "Total Top Up / N Records / amount") that
+            # shows its own green "Success" badge regardless of what the actual transaction
+            # rows below say - confirmed live on 2026-09-03, where the summary badge read
+            # "Success" while the newest row was stuck "Processing" and the two before it were
+            # "Expired". A selector matching "the first Success text anywhere" grabs that badge,
+            # not any transaction's real status, and only double-checks the FAIL direction (via
+            # the AI verifier) - never catches this false-PASS. So the AI verifier is now the
+            # sole judge here, with a prompt that names the misleading badge explicitly.
+            print("  Asking AI verifier to judge the actual transaction result...")
+            ai_verdict, ai_reason = ai_verify_screenshot(
+                "top_up_transaction_history.png",
+                "This is a casino site's Transaction History modal, filtered to 'Top Up'. Near the top there "
+                "is a summary card (e.g. 'Total Top Up / N Records / amount') that may show its own green "
+                "'Success' badge regardless of the actual outcome below - IGNORE that summary badge entirely, "
+                "it does not reflect any individual transaction's result. Instead, look at the transaction "
+                "table itself, find the row with the most recent Date/Time (the table is sorted newest-first), "
+                "and read ONLY that row's own Status column. PASS means that specific newest row's Status says "
+                "Success. FAIL means it says Processing, Expired, Pending, Failed, or any other non-success "
+                "state, or no Top Up row for today is visible at all."
+            )
+            print(f"  [AI Verifier] {ai_verdict}: {ai_reason}")
+            if ai_verdict != "PASS":
+                RESULTS_MAP[24] = "FAIL"
+                RESULTS_MAP[25] = "FAIL"
+                ERROR_DETAILS.append(f"Top up error: newest transaction history row is not Success (AI verifier: {ai_reason})")
             else:
-                print("\n[WARNING] 'Success' status tag not immediately visible on screen.")
+                print("\n=======================================================")
+                print("[VERIFICATION SUCCESS] Top Up Transaction Status confirmed by AI verifier.")
+                print("=======================================================\n")
 
         except Exception as e:
             print(f"Error during verification sequence: {e}")
+            RESULTS_MAP[24] = "FAIL"
+            RESULTS_MAP[25] = "FAIL"
+            ERROR_DETAILS.append(f"Top up verification error: {e}")
 
         # STEP I: WITHDRAWAL AUTOMATION FLOW
         print("11. Starting Withdrawal Automation Flow...")
@@ -854,13 +1095,24 @@ try:
             print("  Selecting maximum available withdrawal amount...")
             max_btn = withdraw_modal.locator("button:has-text('Max')").first
             max_btn.wait_for(state="visible", timeout=8000)
-            
+
+            # A native `disabled` button never dispatches a click event, even via
+            # a forced `el.click()` - so the old click-then-JS-fallback pattern
+            # silently no-ops here and prints a false "clicked!" success, which
+            # then wastes the next ~20s failing somewhere else (the progress
+            # modal never appearing) with no clue this was the real cause.
+            # Confirmed live: CasinoPlus disables Max/Confirm when there's no
+            # available balance to withdraw - most often because the deposit
+            # earlier in the same run never actually completed.
+            if max_btn.is_disabled():
+                raise RuntimeError("Max amount button is disabled - likely no available balance to withdraw (check whether this run's deposit actually completed).")
+
             try:
                 max_btn.click(timeout=3000)
             except Exception as e:
                 log_error("Max amount button standard click failed, using JS fallback", e)
                 max_btn.evaluate("el => el.click()")
-                
+
             print("  Max amount button clicked!")
 
             page.wait_for_timeout(1000)
@@ -868,13 +1120,16 @@ try:
             print("  Submitting initial withdrawal confirmation...")
             confirm_btn = withdraw_modal.locator("button:has-text('Confirm')").first
             confirm_btn.wait_for(state="visible", timeout=8000)
-            
+
+            if confirm_btn.is_disabled():
+                raise RuntimeError("Withdraw Confirm button is disabled - likely no available balance to withdraw (check whether this run's deposit actually completed).")
+
             try:
                 confirm_btn.click(timeout=3000)
             except Exception as e:
                 log_error("Withdraw Confirm button standard click failed, using JS fallback", e)
                 confirm_btn.evaluate("el => el.click()")
-                
+
             print("  Initial withdrawal request submitted!")
 
             print("  Waiting for 'Payment in progress' modal...")
@@ -917,6 +1172,22 @@ try:
 
             if not success_found:
                 print("  [WARNING] Timed out waiting for GCash status to reach Success.")
+                print("  Asking AI verifier to double-check the withdrawal status screenshot...")
+                page.screenshot(path="withdrawal_timeout_check.png")
+                ai_verdict, ai_reason = ai_verify_screenshot(
+                    "withdrawal_timeout_check.png",
+                    "This is a casino site's withdrawal status screen. PASS means a successful withdrawal with "
+                    "a green Success status is visible. FAIL means it still shows processing, pending, an "
+                    "error, or a timed-out state."
+                )
+                print(f"  [AI Verifier] {ai_verdict}: {ai_reason}")
+                if ai_verdict != "PASS":
+                    RESULTS_MAP[27] = "FAIL"
+                    RESULTS_MAP[28] = "FAIL"
+                    RESULTS_MAP[29] = "FAIL"
+                    ERROR_DETAILS.append(f"Withdrawal error: timed out waiting for GCash status to reach Success (AI verifier: {ai_reason})")
+                else:
+                    print("  [VERIFICATION SUCCESS] AI verifier confirms withdrawal succeeded despite selector miss.")
             else:
                 print("  Status verified as SUCCESS! Waiting 15 seconds before clicking pill...")
                 page.wait_for_timeout(15000)
@@ -940,6 +1211,11 @@ try:
 
         except Exception as e:
             print(f"Error during withdrawal sequence: {e}")
+            RESULTS_MAP[26] = "FAIL"
+            RESULTS_MAP[27] = "FAIL"
+            RESULTS_MAP[28] = "FAIL"
+            RESULTS_MAP[29] = "FAIL"
+            ERROR_DETAILS.append(f"Withdrawal error: {e}")
 
         page.wait_for_timeout(5000)
         browser.close()

@@ -104,8 +104,46 @@ want to understand or customize one piece.
 ## 4. Connecting the Android phone via ADB
 
 ### First-time setup on the phone
+
+**Stock Android / Pixel / Samsung:**
 1. Settings → About Phone → tap **Build Number** 7 times in a row (this unlocks Developer Options)
 2. Settings → System → **Developer Options** → enable **USB debugging**
+
+**Xiaomi / Redmi (MIUI or HyperOS)** — both paths above are in different places:
+1. Settings → **About phone** → tap **OS version** 7 times (labelled **MIUI version** on MIUI 14
+   and older). The phone currently in use is a Redmi 13C on HyperOS `V816` / Android 14.
+2. Settings → **Additional settings** → **Developer options** → enable **USB debugging**.
+   It is *not* under Settings → System on MIUI.
+3. **USB debugging (Security settings)** is a separate Xiaomi-only toggle that gates *simulating
+   input* over adb, and enabling it demands a signed-in Mi account, an inserted SIM, and mobile
+   data. Test whether you actually need it before going through that — on the Redmi 13C
+   (HyperOS V816) plain `input` already works with it **off**:
+   ```bash
+   adb shell input keyevent KEYCODE_SLEEP; sleep 2; adb shell dumpsys power | grep -m1 mWakefulness
+   adb shell input keyevent KEYCODE_WAKEUP; sleep 2; adb shell dumpsys power | grep -m1 mWakefulness
+   ```
+   If `mWakefulness` flips `Asleep` → `Awake`, simulated input works and you can leave the toggle
+   off. If it never changes, that toggle is what's blocking you.
+4. Two MIUI-specific settings this pipeline needs, because a run is 25-40 min unattended:
+   - Screen lock set to **None** (Settings → Passwords & security → Screen lock) and Developer
+     options → **Stay awake**. Nothing in the automation can unlock a locked screen.
+   - Settings → Apps → Manage apps → **GCash** → Battery saver **No restrictions** + **Autostart**
+     on, or MIUI can kill GCash between the QR push and the payment confirm.
+
+### Verifying a newly-swapped phone
+
+The GCash coordinate fallbacks in `script.py` are stored in dp and scaled to the live device by
+`get_screen_metrics()`, so a resolution change no longer silently breaks them — but confirm the
+four mechanisms the pipeline actually depends on:
+```bash
+adb shell wm size && adb shell wm density        # feeds get_screen_metrics()
+adb shell uiautomator dump /storage/emulated/0/window_dump.xml   # the screen-reading mechanism
+adb shell "content query --uri content://sms/inbox --projection body --sort 'date DESC'" | head -2
+adb shell pm list packages | grep gcash          # must be com.globe.gcash.android
+```
+If the SIM changed too, `USERNAME` in `.env` must be updated to the new number **and** the
+CasinoPlus account re-registered to it — that one value is the web login, the number OTPs are read
+from on this phone, and the source of `CALLBACK_PHONE`.
 
 ### Connecting
 1. Plug the phone into the Mac with a USB cable (**must support data transfer**, not a charge-only cable)

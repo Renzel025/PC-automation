@@ -1,5 +1,7 @@
 # Secrets - never commit real credentials
 .env
+.env.*
+!.env.example
 
 # Machine-specific - setup.sh recreates these fresh on any machine
 .venv/

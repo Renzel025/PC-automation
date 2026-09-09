@@ -211,8 +211,8 @@ are hidden system binaries, browsing to them normally won't work).
 | Permission | Add | Why |
 |---|---|---|
 | **Full Disk Access** | `/bin/bash` | Only needed if this project lives inside `~/Desktop`, `~/Documents`, or `~/Downloads` - those are TCC-protected, and a `launchd`-spawned `bash` has no access to them by default even though your own Terminal does. Symptom without it: `shell-init: error retrieving current directory: ... Operation not permitted`. Simplest fix is actually to put the project elsewhere (e.g. `~/PC-automation`) and skip this grant entirely. |
-| **Screen Recording** | `/opt/homebrew/bin/ffmpeg` | Without it, `ffmpeg -f avfoundation` hangs silently instead of failing - it never captures a frame, never writes the output file, but the process just sits there. Telltale sign: check `ps aux` for the ffmpeg process and look at its CPU time - ours showed **0.4 seconds of CPU used over 2+ hours** of "running", versus 30%+ CPU when actually recording. |
-| **Accessibility** | `/usr/bin/osascript` and `/bin/bash` | Needed for `window_utils.py`'s `position_scrcpy_window()`, which uses AppleScript's System Events to move the scrcpy window - and separately for PyAutoGUI's mouse/keyboard control during captcha solving. Symptom without it: `osascript is not allowed assistive access. (-1719)`. |
+| **Screen Recording** | `/opt/homebrew/bin/ffmpeg` | Without it, `ffmpeg -f avfoundation` hangs silently instead of failing - it never captures a frame, never writes the output file, but the process just sits there. Telltale sign: check `ps aux` for the ffmpeg process and look at its CPU time - ours showed **0.4 seconds of CPU used over 2+ hours** of "running", versus 30%+ CPU when actually recording. Careful diagnosing this one: a *piped* ffmpeg (`ffmpeg ... 2>&1 \| head -5`) stalls with the exact same low-CPU signature once `head` exits and closes the pipe, which has nothing to do with permissions - reproduce without any pipe before blaming TCC. Note also that `/opt/homebrew/bin/ffmpeg` is a symlink into a **version-numbered** Cellar path (`../Cellar/ffmpeg/9.0.1_1/bin/ffmpeg`) and the binary is ad-hoc signed with no bundle ID, so TCC keys the grant to that path plus the code hash: a later `brew upgrade ffmpeg` can void it and silently stop recordings. Re-check after upgrading ffmpeg. |
+| **Accessibility** | `/usr/bin/osascript` and `/bin/bash` | Needed for PyAutoGUI's mouse/keyboard control during captcha solving. Symptom without it: `osascript is not allowed assistive access. (-1719)`. It is **no longer needed to position scrcpy**: `window_utils.py` now starts scrcpy itself with scrcpy's own `--window-x/y/width/height` flags, which require no permission at all. AppleScript is still used to move an *already-running* scrcpy (i.e. one you started by hand), and that path does need this grant - but a scheduled run has nobody to pre-start scrcpy, so it takes the self-launch path and needs nothing. |
 
 Each of these has to be granted through the GUI - Apple deliberately blocks
 scripting any of them (a script silently granting itself Full Disk Access or
@@ -227,5 +227,44 @@ python3 -c "import playwright, seleniumbase, openpyxl, requests, pyautogui; prin
 ```
 
 If all three succeed, you're ready to run `./run.sh` manually, and once that
-works cleanly, load the scheduler (see the main setup checklist for the
-`launchctl load` step).
+works cleanly, load the scheduler (below).
+
+## 7. Running every 2 hours (launchd, not cron)
+
+macOS still ships `cron`, but don't use it here. A `cron` job runs outside your
+GUI login session, so it cannot drive Chrome, capture the screen, or place
+windows - the three things this pipeline is built on. `launchd` LaunchAgents run
+*inside* your session, which is why this project ships one.
+
+`setup.sh` writes the agent (it does not load it) to:
+
+```
+~/Library/LaunchAgents/com.pcweb.automation.plist
+```
+
+It runs `/bin/bash <project>/run.sh` on a `StartCalendarInterval` with twelve
+entries - every even hour at :00 (00, 02, 04 ... 22) - and sends stdout/stderr to
+`downloaded_files/launchd_stdout.log` / `launchd_stderr.log`.
+
+```bash
+launchctl load ~/Library/LaunchAgents/com.pcweb.automation.plist     # enable
+launchctl list | grep pcweb                                         # "-  0  com.pcweb.automation" = loaded, idle
+launchctl kickstart -k gui/$(id -u)/com.pcweb.automation            # fire one run NOW (a REAL run)
+launchctl unload ~/Library/LaunchAgents/com.pcweb.automation.plist   # disable
+```
+
+Notes that actually bite:
+
+- **The Mac must be awake and logged in.** A LaunchAgent doesn't exist until you
+  log in, and a missed calendar slot fires once on wake, not once per slot missed.
+- **No overlap protection is needed from you** - `run.sh`'s lock file already makes
+  a scheduled run skip cleanly if a manual one is still going, and vice versa.
+- **`launchd` gives the job a bare environment** (no Homebrew on `PATH`, no
+  guaranteed working directory). `run.sh` compensates with its own `cd` and
+  `export PATH=/opt/homebrew/bin:$PATH`; any new dependency on a login-shell
+  variable has to be added there too, or it will work by hand and fail on schedule.
+- **You don't need to pre-start scrcpy for scheduled runs** - `run.sh` starts it
+  itself, already positioned. That was previously a manual pre-step, which a
+  scheduled run had nobody to perform, so those runs recorded no phone at all.
+- **Verify with a real run before trusting it.** `launchctl kickstart` above runs
+  the full pipeline including a real deposit, withdrawal, and Lark post.

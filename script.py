@@ -10,6 +10,7 @@ from seleniumbase import sb_cdp
 from window_utils import arrange_recording_layout
 from ai_verify import ai_verify_screenshot
 from cloudflare_utils import solve_cloudflare
+from results_store import merge_rows
 
 # Load environment variables from .env file
 load_dotenv()
@@ -27,14 +28,28 @@ import json
 if not USERNAME or not PASSWORD:
     raise ValueError("Error: USERNAME or PASSWORD missing from environment variables or .env file!")
 
+# IMAGE_PATH is only needed ~20 minutes into the run (the live chat attachment), and
+# it's per-machine, so a stale value from another machine's home directory used to
+# go unnoticed until then - and even then only as a swallowed one-line note. Warn at
+# second 0 instead. Not fatal: a scheduled deposit/withdrawal run is still worth
+# doing without the chat attachment, so this reports loudly rather than aborting.
+if not IMAGE_PATH:
+    print("[WARN] IMAGE_PATH is not set in .env - the live chat image attachment (row 30) will FAIL.")
+elif not os.access(IMAGE_PATH, os.R_OK):
+    print(f"[WARN] IMAGE_PATH '{IMAGE_PATH}' is missing or unreadable by this user "
+          f"({os.getenv('USER', 'unknown')}) - the live chat image attachment (row 30) will FAIL.")
+
 # Test Execution Tracking Map (maps spreadsheet row number to status)
 RESULTS_MAP = {
     5: "PASS",   # Sign up - Important Notice
     6: "PASS",   # Sign up - OTP
     7: "PASS",   # Sign up - Account Login Successful
-    8: "PASS",   # Sign In - v4.1
+    # Row 8 (Sign In - v4.1) is written by visit_site.py, which runs BEFORE
+    # this process. Deliberately absent: a default here would overwrite that
+    # stage's real version verdict with an unconditional PASS.
     9: "PASS",   # Sign In - OTP
-    10: "PASS",  # Sign In - Password
+    10: "PASS",  # Sign In - Password (written by change_password.py, which runs after
+                 # this process and MERGES row 10 into last_run_results.json)
     23: "PASS",  # Deposit - Deposit Function
     24: "PASS",  # Deposit - Balance Reflection
     25: "PASS",  # Deposit - Transaction History
@@ -62,11 +77,63 @@ class GCashIntegrityBlocked(Exception):
 # ADB HELPER FUNCTIONS
 # ==========================================
 
+DUMP_PATH = "/storage/emulated/0/window_dump.xml"
+
+def dump_ui_xml():
+    """
+    Dumps the current Android UI hierarchy and returns it, or None if the dump
+    did not actually happen.
+
+    Every caller used to run `uiautomator dump` with its output sent to DEVNULL
+    and then unconditionally `cat` the dump file. That is unsafe in three
+    compounding ways, all confirmed live on this device:
+
+    1. `uiautomator dump` FAILS during GCash's splash screen with
+       "ERROR: null root node returned by UiTestAutomationBridge" - there is no
+       accessibility root to walk yet.
+    2. It still exits with status 0 in that case, so returncode can't detect it;
+       the only signal is the message text, which DEVNULL was throwing away.
+    3. The dump file from the PREVIOUS step (or previous run) is still sitting on
+       the phone, so the follow-up `cat` silently returns that stale screen as if
+       it were the current one.
+
+    That combination is what made wait_for_gcash_ready report "GCash is ALREADY
+    logged in and on the Home screen!" while the phone was really sitting on the
+    MPIN lock screen: it was reading a leftover home-screen dump. Worse, a stale
+    file is byte-identical on every poll, so it satisfied the two-consecutive-
+    reads debounce immediately - hence "reached a stable state after 4s", the
+    fastest result the loop can possibly produce.
+
+    So: delete the file first (a stale read becomes impossible rather than
+    merely unlikely), verify the dump reported success, and return None on
+    failure so callers treat it as "screen not readable yet" instead of
+    believing an old screen.
+    """
+    subprocess.run(["adb", "shell", "rm", "-f", DUMP_PATH],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    res = subprocess.run(["adb", "shell", "uiautomator", "dump", DUMP_PATH],
+                         capture_output=True, text=True)
+    message = ((res.stdout or "") + (res.stderr or "")).strip()
+    if "dumped to" not in message.lower():
+        print(f"  [ADB] Screen dump unavailable (screen not ready): {message[:120] or 'no output'}")
+        return None
+
+    out = subprocess.run(["adb", "shell", "cat", DUMP_PATH], capture_output=True, text=True)
+    xml_data = out.stdout
+    if "<hierarchy" not in xml_data:
+        print("  [ADB] Screen dump reported success but the file was unreadable/empty.")
+        return None
+    return xml_data
+
 def get_gcash_xml():
-    """Dumps and returns the current Android screen XML in lowercase."""
-    subprocess.run(["adb", "shell", "uiautomator", "dump", "/storage/emulated/0/window_dump.xml"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    out = subprocess.run(["adb", "shell", "cat", "/storage/emulated/0/window_dump.xml"], capture_output=True, text=True)
-    return out.stdout.lower()
+    """
+    Returns the current Android screen XML in lowercase, or "" if the screen
+    could not be read at all (see dump_ui_xml). "" deliberately matches no
+    marker, so a caller polling for a known state keeps waiting instead of
+    acting on a stale screen.
+    """
+    xml_data = dump_ui_xml()
+    return xml_data.lower() if xml_data else ""
 
 def wait_for_gcash_ready(max_wait=45, poll_interval=2, stable_reads=2):
     """
@@ -95,23 +162,30 @@ def wait_for_gcash_ready(max_wait=45, poll_interval=2, stable_reads=2):
         time.sleep(poll_interval)
         elapsed += poll_interval
         xml_data = get_gcash_xml()
-        if any(marker in xml_data for marker in known_markers):
+        seen = [marker for marker in known_markers if marker in xml_data]
+        if seen:
             consecutive_matches += 1
             if consecutive_matches >= stable_reads:
-                print(f"  [ADB] GCash reached a stable, recognizable state after {elapsed}s.")
+                print(f"  [ADB] GCash reached a stable, recognizable state after {elapsed}s "
+                      f"(markers: {', '.join(seen)}).")
                 return xml_data
+            # Say WHY this poll isn't conclusive yet - the old message said
+            # "still loading" here too, which read as "nothing on screen"
+            # when a marker had in fact already matched once.
+            print(f"  [ADB] Saw {seen} at {elapsed}s; awaiting {stable_reads - consecutive_matches} "
+                  f"more matching read(s) to confirm. ({elapsed}s/{max_wait}s)")
         else:
             consecutive_matches = 0
-        print(f"  [ADB] GCash still loading... ({elapsed}s/{max_wait}s)")
+            print(f"  [ADB] GCash still loading... ({elapsed}s/{max_wait}s)")
     print(f"  [ADB] Warning: GCash did not reach a recognizable state within {max_wait}s, proceeding with last known screen anyway.")
     return xml_data
 
 def adb_click_text(target_text, exact=False, bottom_only=False):
     """Dumps Android UI, finds specific text on screen, and taps its center coordinates."""
     try:
-        subprocess.run(["adb", "shell", "uiautomator", "dump", "/storage/emulated/0/window_dump.xml"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        out = subprocess.run(["adb", "shell", "cat", "/storage/emulated/0/window_dump.xml"], capture_output=True, text=True)
-        xml_data = out.stdout
+        xml_data = dump_ui_xml()
+        if not xml_data:
+            return False
 
         matches = list(re.finditer(r'(?:text|content-desc)="([^"]*?)".*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml_data))
 
@@ -147,9 +221,9 @@ def adb_click_text(target_text, exact=False, bottom_only=False):
 def adb_click_pin_digit(digit):
     """Finds physical digit key on screen to handle dynamic or custom keypads."""
     try:
-        subprocess.run(["adb", "shell", "uiautomator", "dump", "/storage/emulated/0/window_dump.xml"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        out = subprocess.run(["adb", "shell", "cat", "/storage/emulated/0/window_dump.xml"], capture_output=True, text=True)
-        xml_data = out.stdout
+        xml_data = dump_ui_xml()
+        if not xml_data:
+            return False
         
         matches = re.finditer(r'(?:text|content-desc)="([^"]*?)".*?bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', xml_data)
         best_y, best_x = -1, -1
@@ -261,9 +335,9 @@ def adb_click_first_picker_tile():
     landed on the second tile instead).
     """
     try:
-        subprocess.run(["adb", "shell", "uiautomator", "dump", "/storage/emulated/0/window_dump.xml"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        out = subprocess.run(["adb", "shell", "cat", "/storage/emulated/0/window_dump.xml"], capture_output=True, text=True)
-        xml_data = out.stdout
+        xml_data = dump_ui_xml()
+        if not xml_data:
+            return False
 
         tiles = []
         for tag in re.finditer(r'<node[^>]*>', xml_data):
@@ -684,25 +758,65 @@ try:
             page.wait_for_timeout(2000)
 
             print("Uploading image attachment...")
+            # This step used to swallow every failure into a one-line "note" and then
+            # mark row 30 PASS regardless, so an attachment that never left the machine
+            # was indistinguishable from one the agent actually received. Confirmed live:
+            # with a stale IMAGE_PATH pointing at another account's home directory,
+            # set_input_files raised PermissionError, the except printed the note, and the
+            # sheet still said PASS. So the local file being unusable now fails row 30.
+            # What is NOT checked here is whether the agent actually received the image -
+            # that would need this widget's transcript markup, which isn't known; the
+            # el.files read below looked like such a check but wasn't (see its comment).
+            if not IMAGE_PATH:
+                raise RuntimeError("IMAGE_PATH is not set in .env - no attachment to send.")
+            if not os.access(IMAGE_PATH, os.R_OK):
+                raise RuntimeError(
+                    f"IMAGE_PATH '{IMAGE_PATH}' is missing or unreadable by this user - "
+                    "fix the path in .env (it must be readable by the account running the pipeline)."
+                )
+
+            tool_btn = chat_target.locator("button[class*='tool-btn'], .upload-icon, img[alt*='upload']").first
+            if tool_btn.is_visible(timeout=2000):
+                tool_btn.click(force=True)
+                page.wait_for_timeout(1000)
+
+            file_input = chat_target.locator("input[type='file']").first
+            file_input.set_input_files(IMAGE_PATH)
+
+            # el.files is LOGGED ONLY, never used as a verdict. Confirmed live on this
+            # widget: its change handler uploads the file and clears its own input
+            # immediately, so a SUCCESSFUL send reads back files.length == 0. An earlier
+            # version of this check treated that as "File input accepted no file" and
+            # wrongly failed row 30 on a run where the image did reach the agent - an
+            # empty input here is the success signature, not a failure. The genuine
+            # failure mode (a stale/unreadable IMAGE_PATH) is caught by the os.access
+            # pre-flight above and by set_input_files raising, both before this point.
             try:
-                tool_btn = chat_target.locator("button[class*='tool-btn'], .upload-icon, img[alt*='upload']").first
-                if tool_btn.is_visible(timeout=2000):
-                    tool_btn.click(force=True)
-                    page.wait_for_timeout(1000)
+                staged = file_input.evaluate(
+                    "el => el.files.length ? el.files[0].name + ' (' + el.files[0].size + ' bytes)' : ''"
+                )
+                if staged:
+                    print(f"  Attachment staged on the chat's file input: {staged}")
+                else:
+                    print("  Chat widget consumed the file on change and cleared its input "
+                          "(expected for this widget - the upload is already in flight).")
+            except Exception as e:
+                log_error("Reading back the staged attachment (informational only)", e)
 
-                file_input = chat_target.locator("input[type='file']").first
-                file_input.set_input_files(IMAGE_PATH)
-                print("Image selected and attached successfully!")
-                page.wait_for_timeout(2000)
+            page.wait_for_timeout(2000)
 
-                attach_send_btn = chat_target.locator("img[alt='Send'], button:has-text('Send')").first
-                if attach_send_btn.is_visible(timeout=1500):
-                    attach_send_btn.click(force=True)
-            except Exception as att_err:
-                print(f"Attachment upload note: {att_err}")
+            # Also optional: a widget that auto-uploads on change has nothing left for a
+            # Send click to submit, so a missing Send button here is not an error either.
+            attach_send_btn = chat_target.locator("img[alt='Send'], button:has-text('Send')").first
+            if attach_send_btn.is_visible(timeout=1500):
+                attach_send_btn.click(force=True)
+                print("  Clicked Send for the attachment.")
+            else:
+                print("  No Send button for the attachment - already submitted on change.")
+            page.wait_for_timeout(3000)
 
             RESULTS_MAP[30] = "PASS"
-            print("Live Agent Chat test passed!")
+            print("Live Agent Chat test passed (text sent; image handed to the chat widget).")
 
         except Exception as e:
             print(f"Error in Live Agent Chat sequence: {e}")
@@ -1227,9 +1341,10 @@ finally:
     # process afterward and would otherwise have no idea which steps actually failed.
     overall_status = "FAIL" if "FAIL" in RESULTS_MAP.values() else "SUCCESS"
     try:
-        os.makedirs(os.path.dirname(RESULTS_FILE), exist_ok=True)
-        with open(RESULTS_FILE, "w") as f:
-            json.dump({"results_map": RESULTS_MAP, "error_details": ERROR_DETAILS, "status": overall_status}, f, indent=2)
+        # MERGE, never replace. visit_site.py already wrote row 8 by this point
+        # and change_password.py writes row 10 afterwards; the old blind
+        # json.dump here replaced the whole file and silently discarded row 8.
+        merge_rows(RESULTS_MAP, error_details=ERROR_DETAILS, status=overall_status)
         print(f"[Results] Saved run results to {RESULTS_FILE} (status={overall_status})")
     except Exception as e:
         log_error("Saving run results file", e)
